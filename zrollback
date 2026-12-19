@@ -1,0 +1,102 @@
+#!/bin/sh
+
+name=${0##*/}
+d=bsddialog
+dataset=${1-}
+tmp=
+props=
+
+error ()
+{
+	echo "$name: $*" >&2
+	exit 1
+}
+
+msg ()
+{
+	$d --msgbox "$1" 0 0
+}
+
+yesno ()
+{
+	$d --defaultno --yesno "$1" 0 0
+}
+
+cleanup ()
+{
+	rm -f "$tmp" "$props"
+}
+
+command -v $d >/dev/null 2>&1 || error "$d not found (install devel/bsddialog)"
+command -v zfs >/dev/null 2>&1 || error "zfs not found"
+[ -t 0 ] && [ -t 1 ] || error "must be run from a terminal"
+[ $# -le 1 ] || error "usage: $name [dataset]"
+if [ -n "$dataset" ]; then
+	zfs list -H -o name "$dataset" >/dev/null 2>&1 || error "no such dataset: $dataset"
+fi
+
+tmp=$(mktemp -t "$name") || error "mktemp failed"
+props=$(mktemp -t "$name") || error "mktemp failed"
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+while :; do
+	if [ -n "$dataset" ]; then
+		snaps=$(zfs list -H -r -t snapshot -o name "$dataset") || error "zfs list failed"
+	else
+		snaps=$(zfs list -H -t snapshot -o name) || error "zfs list failed"
+	fi
+	if [ -z "$snaps" ]; then
+		msg "No snapshots found."
+		exit 0
+	fi
+
+	set --
+	while IFS= read -r s; do
+		set -- "$@" "$s" "$s"
+	done <<EOF
+$snaps
+EOF
+
+	$d --title "$name" \
+	    --ok-label Properties \
+	    --extra-button --extra-label Rollback \
+	    --help-button --help-label Destroy \
+	    --cancel-label Quit \
+	    --no-tags \
+	    --menu "Snapshots" 0 0 0 "$@" 2>"$tmp"
+	rc=$?
+	sel=$(cat "$tmp")
+
+	case $rc in
+	0)
+		if err=$(zfs get -H -o property,value,source all "$sel" 2>&1 >"$props"); then
+			$d --title "$sel" --textbox "$props" 0 0
+		else
+			msg "zfs get $sel failed: $err"
+		fi
+		;;
+	2)
+		sel=${sel#HELP }
+		if yesno "Destroy $sel? This cannot be undone."; then
+			err=$(zfs destroy "$sel" 2>&1) || msg "zfs destroy $sel failed: $err"
+		fi
+		;;
+	3)
+		yesno "Roll back to $sel? Changes since this snapshot will be lost." || continue
+		err=$(zfs rollback "$sel" 2>&1) && continue
+		case $err in
+		*"more recent snapshots"*)
+			yesno "Newer snapshots exist. Destroy them and roll back?" || continue
+			err=$(zfs rollback -r "$sel" 2>&1) || msg "zfs rollback -r $sel failed: $err"
+			;;
+		*)
+			msg "zfs rollback $sel failed: $err"
+			;;
+		esac
+		;;
+	*)
+		exit 0
+		;;
+	esac
+done
